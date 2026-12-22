@@ -2,6 +2,11 @@
 
 Connect a Motorola Quantar to MMDVM P25 reflectors through a DVM-V24 adapter and a Raspberry Pi. This fork of [Wodie/P25Link](https://github.com/Wodie/p25link) adds buffered network audio, timed serial output, spoken talkgroup numbers and automatic reflector updates.
 
+> [!IMPORTANT]
+> **Using a Motorola Quantar with a DVM-V24 V2?** We recommend flashing our [modified Quantar firmware (v2.2.0-quantar.1)](https://github.com/dph245/dvmv24/releases/tag/v2.2.0-quantar.1) onto the adapter before running P25Link. It keeps HDLC reception active during rapid PTT changes to help prevent missed calls from RF to the network.
+>
+> Use `dvm-v24-v2.bin` only on V2 boards with an STM32F103C8 and CP2102N. [Back up the original firmware](https://github.com/dph245/dvmv24/tree/main/tools) and verify the download against the release’s [SHA256SUMS](https://github.com/dph245/dvmv24/releases/download/v2.2.0-quantar.1/SHA256SUMS) before flashing.
+
 ## Quantar V2 bench results
 
 Tested with the [DVM-V24 V2 Quantar firmware and backup tools](https://github.com/dph245/dvmv24), a CP2102 and an ARM64 Raspberry Pi running Debian 13 (Trixie) with Perl 5.40. On a dummy load the operator confirmed 19 successful calls, including rapid PTT changes. P25Link accepted 2,583 serial voice frames and passed all 2,583 to the UDP socket. This measures local forwarding. It cannot confirm delivery to a remote listener.
