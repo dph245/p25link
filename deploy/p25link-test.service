@@ -1,0 +1,22 @@
+[Unit]
+Description=P25Link Quantar (Perl, MMDVM jitter buffer)
+Wants=network-online.target
+After=network-online.target p25link.service
+Conflicts=p25link.service
+StartLimitIntervalSec=0
+
+[Service]
+Type=exec
+User=p25link
+WorkingDirectory=/opt/p25link-test
+UMask=0077
+NoNewPrivileges=yes
+ReadOnlyPaths=/opt/p25link
+ExecStartPre=/bin/bash /opt/p25link-test/check-ready
+ExecStart=/opt/p25link-test/run-test
+Restart=always
+RestartSec=10s
+TimeoutStartSec=45s
+
+[Install]
+WantedBy=multi-user.target

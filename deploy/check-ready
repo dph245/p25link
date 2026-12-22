@@ -1,0 +1,14 @@
+#!/bin/bash
+set -eu
+cd /opt/p25link-test
+if [[ ! -c /dev/ttyUSB0 || ! -r /dev/ttyUSB0 || ! -w /dev/ttyUSB0 ]]; then
+    echo "Waiting for DVM-V24 on ttyUSB0" >&2
+    exit 1
+fi
+# MMDVM::Join does not retry DNS failures after initial startup.
+tg=$(awk -F= '/^[[:space:]]*PriorityTG[[:space:]]*=/ {print $2+0; exit}' config.ini)
+peer=$(awk -v tg="$tg" '$1==tg && $2=="MMDVM" {print $3; exit}' hosts.txt)
+if [[ -n "$peer" ]] && ! getent ahosts "$peer" >/dev/null; then
+    echo "Waiting for MMDVM peer resolution" >&2
+    exit 1
+fi

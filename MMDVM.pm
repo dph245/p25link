@@ -15,12 +15,15 @@ use FindBin 1.51 qw( $RealBin );
 use lib $RealBin;
 # Use custom version of FAP:
 use P25Link;
+use Diagnostics;
+use MMDVMJitter;
+my ($jitter, $ending);
 use Quantar;
 
 
 
 use constant MaxLen => 1024; # Max Socket Buffer length.
-use constant Read_Timeout => 0.003;
+use IO::Select;
 
 my $LocalHost;
 my $IPV6Addr;
@@ -51,6 +54,11 @@ sub Init {
 	$IPV6Addr = $cfg->val('Settings', 'IPV6Addr');
 #	my($IPV6AddrIP) = inet_ntop((gethostbyname($IPV6Addr))[4]);
 	$MMDVM_Enabled = $cfg->val('MMDVM', 'MMDVM_Enabled');
+    $jitter = MMDVMJitter->new($cfg->val('MMDVM','JitterStartMs',200),
+                               $cfg->val('MMDVM','JitterMaxMs',1000));
+    $ending = 0;
+    $MMDVM{'Connected'} = 0;
+    Diagnostics::configure($cfg->val("MMDVM", "Diagnostics", 0));
 	$Callsign = $cfg->val('MMDVM', 'Callsign');
 	$RadioID = $cfg->val('MMDVM', 'RadioID');
 	$Version2 = $cfg->val('MMDVM', 'Version2');
@@ -70,7 +78,9 @@ sub Init {
 }
 
 sub Join {
-	my ($TalkGroup, $URL, $Port) = @_;
+    my ($TalkGroup, $URL, $Port) = @_;
+    WriteUnlink($MMDVM_TG) if $MMDVM{'Connected'};
+    $jitter->reset;
 	if ($MMDVM_Enabled) { # Case MMDVM.
 		# Connect to TG.
 		if ($Verbose) {print color('magenta'), "  MMDVM connecting to TG $TalkGroup" .
@@ -84,28 +94,22 @@ sub Join {
 			ReuseAddr => 1,
 			PeerHost => $Packets::TG{$TalkGroup}{'MMDVM_URL'},
 			PeerPort => $Packets::TG{$TalkGroup}{'MMDVM_Port'}
-		) || Sock_Error($TalkGroup);
-
-		# Test Socket
-		if ($MMDVM{'Linked'} == -1) {
-			Packets::SetLinkedTalkGroup($TalkGroup);
-			Packets::SetValidNteworkTG(0);
-			return;
-		}
+        );
+        unless ($MMDVM{'Sock'}) {
+            warn "MMDVM socket setup failed for TG $TalkGroup: $@ $!\n";
+            $MMDVM_TG = 0;
+            Packets::SetValidNteworkTG(0);
+            return;
+        }
 
 		$MMDVM{'Sel'} = IO::Select->new($MMDVM{'Sock'});
 		$MMDVM_TG = $TalkGroup;
 		WritePoll($TalkGroup);
 		WritePoll($TalkGroup);
 		WritePoll($TalkGroup);
+        return 1;
 	}
 
-}
-
-sub Sock_Error {
-	my ($TalkGroup) = @_;
-	warn color('yellow'), "Can not Bind MMDVM : $@\n",  color('reset');
-	Packets::SetTG_Linked(-1);
 }
 
 sub WritePoll {
@@ -124,7 +128,9 @@ sub WritePoll {
 }
 
 sub WriteUnlink {
-	my ($TalkGroup) = @_;
+    my ($TalkGroup) = @_;
+    return unless $MMDVM{'Connected'} && $TalkGroup == $MMDVM_TG;
+    StopCall();
 	my $Filler = chr(0x20);
 	my $Data = chr(0xF1) . $Callsign;
 	for (my $x = length($Data); $x < 11; $x++) {
@@ -145,6 +151,19 @@ sub Rx { # Only HDLC UI Frame. Start on Quantar v.24 Byte 3.
 	if (length($Buffer) < 1) { return; }
 	my $OpCode = ord(substr($Buffer, 0, 1));
 	if ($Verbose) {print "MMDVM_Rx OpCode = " . sprintf("0x%02X", $OpCode) . ", TG $TalkGroup.\n";}
+    return if $OpCode == 0xf0;
+    if ($Packets::Mode == 0) {
+        if ($OpCode == 0xf1) {
+            StopCall();
+        } elsif ($OpCode != 0xa1) {
+            return if !Quantar::GetHDLC_Handshake() || Quantar::GetLocalRx() || Packets::GetLocalActive()
+                || Serial::Owner() eq 'local' || Serial::Failed();
+            my $now = P25Link::GetTickCount();
+            $jitter->receive($TalkGroup, $Buffer, $now);
+            $Packets::TG{$TalkGroup}{'Timer'} = $now if $jitter->busy;
+            return;
+        }
+    }
 	switch ($OpCode) {
 		case [0x60..0x61] { # Headers data.
 			if ($OldBuffer eq $Buffer) {
@@ -201,16 +220,13 @@ sub Rx { # Only HDLC UI Frame. Start on Quantar v.24 Byte 3.
 			$MMDVM{'Prev_UI'} = $OpCode;
 			MMDVM_to_HDLC($Buffer); # Use to bridge MMDVM to HDLC.
 		}
-		case 0xF0 { # Ref. Poll Ack.
-			$MMDVM{'Prev_UI'} = $OpCode;
-			if ($Verbose) {print "  Poll Reflector Ack, TG $TalkGroup.\n";}
-			#$MMDVM{'Connected'} = 1;
-		}	
 		case 0xF1 { # Ref. Disconnect Ack.
 			if ($Verbose) {print "  Ref. Disconnect Ack Rx, TG $TalkGroup.\n";}
 			$MMDVM{'Prev_UI'} = $OpCode;
 			$MMDVM{'Connected'} = 0;
 			$MMDVM{'Sock'}->close();
+            $Packets::TG{$TalkGroup}{'Linked'} = 0;
+            $MMDVM_TG = 0;
 			#$MMDVM_Listen_Enable = 0;
 		}
 		case 0xF2 { # Start of Tx.
@@ -226,9 +242,17 @@ sub Rx { # Only HDLC UI Frame. Start on Quantar v.24 Byte 3.
 
 sub Tx {
 	my ($TalkGroup, $Buffer) = @_;
-	if ($MMDVM{'Connected'}) {
-		$MMDVM{'Sock'}->send($Buffer);
+	unless ($MMDVM{'Connected'}) {
+		Diagnostics::uplink('disconnected');
+		return;
 	}
+	my $n = $MMDVM{'Sock'}->send($Buffer);
+	if (!defined $n) {
+		Diagnostics::uplink('send_error', 0 + $!);
+	} else {
+		Diagnostics::uplink($n == length($Buffer) ? 'udp_sent' : 'short_send');
+	}
+	return $n;
 }
 
 sub TimeoutTimer {
@@ -305,45 +329,94 @@ sub MMDVM_to_HDLC {
 	}
 }
 
-sub Events {
-	my $Scan = 0;
-	# MMDVM Receiver.
-	if ($MMDVM{'Connected'}) {
-		my $OutBuffer;
-		my $ValidScan = 0;
-		for my $fh ($MMDVM{'Sel'}->can_read(Read_Timeout)) {
-			my $RemoteHost = $fh->recv(my $Buffer, MaxLen);
-			$RemoteHost = $fh->peerhost;
-			if ($Verbose > 1) { print "  MMDVM_RemoteHost = $RemoteHost\n"; }
-			if (($RemoteHost cmp $LocalHost) != 0) {
-				#if ($Verbose) {print "$hour:$min:$sec $RemoteHost" .
-				#	" MMDVM Data len(" . length($Buffer) . ")\n";
-				#}
-				my $OpCode = ord(substr($Buffer, 0, 1));
-				if ($Verbose > 1) {
-					print "  MMDVM_Receiver OpCode = " . sprintf("0x%X", $OpCode) . "\n";
-				}
-				if ($OpCode == 0xF0) { # Ref. Poll Ack.
-					Rx($MMDVM_TG, $Buffer);
-				} else {
-					if (($Packets::PauseScan == 0) and ($Packets::TG{$MMDVM_TG}{'Scan'} > $Scan)) {
-						$OutBuffer = $Buffer;
-						$Scan = $Packets::TG{$MMDVM_TG}{'Scan'};
-					}
-					if ($MMDVM_TG == Packets::GetLinkedTalkGroup()) {
-						$ValidScan = 1;
-						$OutBuffer = $Buffer;
-					}
-				}
-			}
-			if ($ValidScan) {
-				Rx($MMDVM_TG, $OutBuffer);
-			}
-		}
-	}
+sub Busy { $jitter->busy || $ending }
+
+sub EndCall {
+    my ($normal) = @_;
+    my $rtrt = $Quantar::HDLC_RTRT_Enabled ? Quantar::C_RTRT_Enabled : Quantar::C_RTRT_Disabled;
+    my $end = pack('C*', 0xfd, Quantar::C_UI, 0, 2, $rtrt,
+                   Quantar::C_EndTx, Quantar::C_DVoice, (0)x5);
+    Quantar::HDLC_Tx($end, 1, 'network') for 1..2;
+    $ending = $normal ? 1 : 2;
 }
 
+sub StopCall {
+    return unless $jitter && $jitter->busy;
+    my $active = $jitter->active;
+    $jitter->reset;
+    if ($active) {
+        Serial::Cancel('network');
+        if (Quantar::GetHDLC_Handshake() && !Quantar::GetLocalRx() && !Packets::GetLocalActive() && !Serial::Failed()) {
+            EndCall(0);
+        } else {
+            Serial::Claim('');
+            Quantar::SetHDLC_TxTraffic(0);
+        }
+    }
+}
 
+sub Service {
+    return unless Busy();
+    if (!Quantar::GetHDLC_Handshake() || Quantar::GetLocalRx() || Packets::GetLocalActive() || Serial::Failed()) {
+        $jitter->reset;
+        Serial::Cancel('network');
+        Serial::Claim('');
+        Quantar::SetHDLC_TxTraffic(0);
+        $ending = 0;
+        return;
+    }
+    if ($ending && Serial::Empty()) {
+        $Packets::Pending_CourtesyTone = 2 if $ending == 1 && $Packets::UseRemoteCourtesyTone;
+        Diagnostics::count('end_tx');
+        Quantar::SetHDLC_TxTraffic(0);
+        Serial::Claim('');
+        $ending = 0;
+    }
+    return if $ending || !$jitter->busy;
+    if ($MMDVM_TG != Packets::GetLinkedTalkGroup()) {
+        StopCall();
+        return;
+    }
+    my $now = P25Link::GetTickCount();
+    if ($jitter->active && $now - Serial::Deadline() > 0.080) {
+        Diagnostics::count('deadline_abort');
+        StopCall();
+        return;
+    }
+    return unless Serial::Ready($now);
+    my $data = $jitter->take($now);
+    return unless defined $data;
+    Serial::Claim('network');
+    if (ord($data) == 0x80) {
+        EndCall(!$jitter->aborted);
+    } else {
+        Quantar::SetHDLC_TxTraffic(1);
+        Quantar::HDLC_Tx("\xfd\x03".$data, 1, 'network');
+    }
+}
+
+sub Events {
+    return unless $MMDVM{'Connected'};
+    my $stop = P25Link::GetTickCount() + 0.001;
+    for (1..16) {
+        last unless $MMDVM{'Connected'};
+        my ($fh) = $MMDVM{'Sel'}->can_read(0);
+        last unless $fh;
+        last unless defined $fh->recv(my $data, MaxLen);
+        Diagnostics::count('udp_rx');
+        if (!length($data) || length($data) == MaxLen) {
+            Diagnostics::count('invalid');
+        } elsif ($fh->peerhost ne $LocalHost) {
+            my $op = ord $data;
+            if ($op == 0xf0 || $op == 0xf1 || $MMDVM_TG == Packets::GetLinkedTalkGroup()) {
+                Rx($MMDVM_TG, $data);
+            }
+        }
+        my $now = P25Link::GetTickCount();
+        last if $now >= $stop;
+        last if $Packets::Mode == 0 && $jitter->active && $now >= Serial::Deadline();
+    }
+}
 
 sub GetLinkedTG {
 	return($MMDVM_TG);
@@ -351,7 +424,7 @@ sub GetLinkedTG {
 
 sub SetLinkedTG {
 	my ($Value) = @_;
-	$$MMDVM_TG = $Value;
+	$MMDVM_TG = $Value;
 }
 
 sub GetEnabled {

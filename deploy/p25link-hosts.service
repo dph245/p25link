@@ -1,0 +1,19 @@
+[Unit]
+Description=Update P25Link reflector directory from Pi-Star
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=oneshot
+User=p25link
+WorkingDirectory=/opt/p25link-test
+ExecStart=/usr/bin/python3 -I /opt/p25link-test/hosts_update.py
+UMask=0077
+Nice=15
+TimeoutStartSec=90
+NoNewPrivileges=yes
+PrivateDevices=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ProtectHome=yes
+ReadWritePaths=/opt/p25link-test

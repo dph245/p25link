@@ -15,6 +15,7 @@ use FindBin 1.51 qw( $RealBin );
 use lib $RealBin;
 use CiscoSTUN;
 use SuperFrame;
+use Diagnostics;
 
 
 
@@ -54,6 +55,81 @@ our $Trigger = 0;
 ##################################################################
 # Settings #######################################################
 ##################################################################
+# Updates use an atomic rename. Only the updater's five-column format is
+# eligible for live reload; the legacy startup reader remains compatible.
+my ($hosts_version, $pending_hosts, $next_check, $idle_since);
+
+sub HostsVersion {
+    my ($file) = @_;
+    my @stat = stat($file);
+    return @stat ? join(':', @stat[0,1,7,9]) : '';
+}
+
+sub RefreshHosts {
+    my ($now) = @_;
+    return unless $Mode == 0 && $TalkGroupsFile;
+    if (Quantar::GetLocalRx() || GetLocalActive() || MMDVM::Busy()
+        || Serial::Owner() || !Serial::Empty() || $Pending_VA || $Pending_CourtesyTone) {
+        $idle_since = undef;
+        return;
+    }
+    $idle_since //= $now;
+    return if $now - $idle_since < 2;
+    unless ($pending_hosts) {
+        return if $now < ($next_check // 0);
+        $next_check = $now + 5;
+        my $version = HostsVersion($TalkGroupsFile);
+        return if !$version || $version eq $hosts_version;
+        open my $fh, '<', $TalkGroupsFile or return;
+        return unless (<$fh> // '') eq "# P25Link managed v1\n";
+        $pending_hosts = {fh=>$fh, version=>HostsVersion($fh), rows=>{}};
+    }
+    my ($fh, $rows) = @{$pending_hosts}{qw(fh rows)};
+    for (1..32) {
+        my $line = <$fh>;
+        if (!defined $line) {
+            my $version = $pending_hosts->{version};
+            $pending_hosts = undef;
+            return unless eof($fh) && close($fh) && HostsVersion($TalkGroupsFile) eq $version;
+            return if !keys(%$rows) || ($PriorityTG > 10 && !exists $rows->{$PriorityTG});
+            # Preserve live connection state. A changed endpoint is used at
+            # the next link; removed/mode-switched groups must be unlinked.
+            for my $tg (keys %TG) {
+                next if $tg == 65535 || !$TG{$tg}{Linked};
+                if (!$rows->{$tg} || $rows->{$tg}{Mode} ne $TG{$tg}{Mode}) {
+                    RemoveLinkTG($tg);
+                    $ValidNteworkTG = 0 if $tg == $LinkedTalkGroup;
+                } else {
+                    $rows->{$tg} = { %{$TG{$tg}}, %{$rows->{$tg}} };
+                }
+            }
+            for my $entry (values %$rows) {
+                $entry->{$_} //= 0 for qw(Linked P25Link_Connected P25NX_Connected MMDVM_Connected);
+            }
+            $rows->{$PriorityTG}{Scan} ||= 100 if $PriorityTG > 10;
+            $rows->{65535} = $TG{65535};
+            %TG = %$rows;
+            $hosts_version = $version;
+            warn "P25Hosts reloaded: ".(keys(%TG)-1)." groups\n";
+            return;
+        }
+        next if $line =~ /^#/;
+        chomp $line;
+        my ($tg,$mode,$host,$port,$scan) = split /\t/, $line, 5;
+        unless (defined $scan && $tg =~ /^[1-9]\d{0,5}$/ && $tg != 65535
+            && $mode =~ /^(MMDVM|P25Link|P25NX)$/ && $host =~ /^[A-Za-z0-9.:-]+$/
+            && $port =~ /^\d+$/ && $port > 0 && $port <= 65535
+            && $scan =~ /^\d+$/ && $scan <= 65535 && !exists $rows->{$tg}) {
+            $pending_hosts = undef;
+            warn "P25Hosts invalid update, keeping live directory\n";
+            return;
+        }
+        $rows->{$tg} = {TalkGroup=>$tg, Mode=>$mode, MMDVM_URL=>$host,
+                         MMDVM_Port=>$port, Scan=>$scan};
+
+    }
+}
+
 sub Load_Settings {
 	my ($ConfigFile) = @_;
 	# Load Settings ini file.
@@ -105,6 +181,8 @@ sub Load_Settings {
 		warn "  *** Error ***   File $TalkGroupsFile not found.\n";
 	} else {
 		print "  File Ok.\n";
+        $hosts_version = HostsVersion($fh);
+        $pending_hosts = $next_check = $idle_since = undef;
 		my %result;
 		while (my $Line = <$fh>) {
 			chomp $Line;
@@ -198,7 +276,9 @@ sub InitScanList {
 ##################################################################
 sub Tx_to_Network {
 	my ($Buffer) = @_;
+	Diagnostics::uplink('routing');
 	if (($LinkedTalkGroup <= 10) or ($ValidNteworkTG == 0)) {
+		Diagnostics::uplink($LinkedTalkGroup <= 10 ? 'local_only' : 'invalid_tg');
 		return;
 	}
 	if ($Verbose) {print color('grey12'), "Tx_to_Network " . $TG{$LinkedTalkGroup}{'Mode'} . 
@@ -228,6 +308,7 @@ sub Tx_to_Network {
 	}
 	if ( MMDVM::GetEnabled() and ($TG{$LinkedTalkGroup}{'Mode'} eq 'MMDVM') and
 		($LinkedTalkGroup > 10) and ($LinkedTalkGroup < 65535) ) { # Case MMDVM.
+		Diagnostics::uplink('mmdvm');
 		HDLC_to_MMDVM($LinkedTalkGroup, $Buffer);
 	}
 }
@@ -365,7 +446,7 @@ sub AddLinkTG {
 			return;
 		}
 		# Connect to TG.
-		MMDVM::Join($TalkGroup, $TG{$TalkGroup}{'MMDVM_URL'}, $TG{$TalkGroup}{'MMDVM_Port'});
+		return unless MMDVM::Join($TalkGroup, $TG{$TalkGroup}{'MMDVM_URL'}, $TG{$TalkGroup}{'MMDVM_Port'});
 	}
 
 	# Finalize linking new TG.
@@ -389,11 +470,10 @@ sub RemoveLinkTG {
 	}
 	print color('magenta'), "RemoveLinkTG $TalkGroup\n", color('reset');
 	# Disconnect from current network.
-	if ($TG{$TalkGroup}{'MMDVM_Connected'}) {
-		MMDVM::WriteUnlink($TalkGroup); 
+	if ($TalkGroup == MMDVM::GetLinkedTG() && $TalkGroup != 0) {
+		MMDVM::WriteUnlink($TalkGroup);
 		MMDVM::SetLinkedTG(0);
 	}
-	if ($TG{$TalkGroup}{'MMDVM_Connected'}) { MMDVM::WriteUnlink($TalkGroup); }
 	if ($TG{$TalkGroup}{'P25Link_Connected'}) { P25Link::Disconnect($TalkGroup); }
 	if ($TG{$TalkGroup}{'P25NX_Connected'}) { P25NX::Disconnect($TalkGroup); }
 	$TG{$TalkGroup}{'Linked'} = 0;
@@ -443,7 +523,7 @@ sub RemoveDynamicTGLink {
 }
 
 sub TxLossTimeout_Timer { # End of Tx timmer (1 sec).
-	if ((Quantar::GetLocalRx() > 0) and (P25Link::GetTickCount() >= int(Quantar::GetLocalRx_Time()) + 2)) {
+	if ((Quantar::GetLocalRx() > 0) and (P25Link::GetTickCount() >= Quantar::GetLocalRx_Time() + 2)) {
 		print color('green'), "TxLosTimeout_Timer event " . Quantar::GetLocalRx() . "\n", color('reset');
 		#if (int(Quant::GetLocalRx_Time()) + 1000) <= $TickCount) {
 		#	print "bla\n" ;

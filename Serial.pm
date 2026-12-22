@@ -4,8 +4,15 @@ package Serial;
 use strict;
 use warnings;
 use Device::SerialPort;
+use DVMStream;
+use DVMStartup;
+my @pending_startup;
+use Diagnostics;
+my $parser;
 use Digest::CRC; # For HDLC CRC.
-use Time::HiRes qw(nanosleep);
+use V24Scheduler;
+my $scheduler;
+my ($owner, $speech);
 use Term::ANSIColor;
 
 
@@ -32,6 +39,8 @@ my $Serial_Data = "";
 # Serial #########################################################
 ##################################################################
 sub Init {
+    $parser = DVMStream->new;
+    ($owner, $speech) = ('', undef);
 	my ($ConfigFile) = @_;
 	# Detect Target OS.
 	$OS = $^O;
@@ -64,6 +73,10 @@ sub Init {
 	$SerialPort->handshake('none');
 	$SerialPort->buffers(4096, 4096);
 	$SerialPort->datatype('raw');
+    my $reset = $cfg->val('Serial', 'DVMV2AutoReset', 0);
+    die "DVMV2AutoReset must be 0 or 1\n" unless $reset =~ /\A[01]\z/;
+    @pending_startup = DVMStartup::normal_boot($SerialPort, $parser, $reset);
+    $scheduler = V24Scheduler->new($SerialPort);
 	#$SerialPort->debug(1);
 	#$SerialPort->write_settings || undef $SerialPort;
 	#$SerialPort->save($SerialPort_Configuration);
@@ -81,63 +94,32 @@ sub Close {
 	$SerialPort->close || die "Failed to close SerialPort.\n";
 }
 
-sub Read { # Read the serial port, look for 0x7E characters and extract data between them.
-	my ($NumChars, $Buffer) = $SerialPort->read(255);
-	if ($NumChars >= 1 ){ #Perl data Arrival test.
-
-		print "Serial Str Data Rx len() = " . length($Buffer) . "\n";
-		#P25Link::Bytes_2_HexString(substr($Buffer, 0, length($Buffer)));
-		#print "Byte = " . ord(substr($Buffer, 2, 1)) . "\n";
-		
-		my $DVM_FRAME_START = ord(substr($Buffer, 0, 1));
-		my $DVM_FRAME_LENGTH = ord(substr($Buffer, 1, 1));
-		my $DVM_FRAME_CMD = ord(substr($Buffer, 2, 1));
-		my $DVM_FRAME_SPARE = ord(substr($Buffer, 3, 1));
-
-		if ($DVM_FRAME_LENGTH != length($Buffer)) {
-			print color('red'), "*** Warning ***   Serial::Read DVM_FRAME_LENGTH $DVM_FRAME_LENGTH != " . length$Buffer . "\n",
-				color('reset');
-			return;
-		}
-
-		if ($DVM_FRAME_START != 0xFE) {
-			print color('red'), "*** Warning ***   Serial::Read DVM_FRAME_START $DVM_FRAME_START != 0xFE\n",
-				color('reset');
-			return;
-		}
-
-		if ($DVM_FRAME_CMD == 0x31) {
-			$Buffer = chr(0xFD) . chr(0x03) . substr($Buffer, 4, length($Buffer) - 4);
-			#P25Link::Bytes_2_HexString(substr($Buffer, 0, length($Buffer)));
-			Quantar::HDLC_Rx($Buffer); # Process a full data stream.
-		}
-
-		#P25Link::Bytes_2_HexString($Buffer);
-#		for (my $x = 0; $x <= $NumChars; $x++) {
-#			if (ord(substr($Buffer, $x, 1)) == 0x7E) {
-#				if (length($Serial_Data) > 0) {
-					#Printer($Serial_Data);
-#					print  color('cyan');
-#					P25Link::Bytes_2_HexString(Decode_HDLC($Serial_Data));
-#					print  color('reset');
-#					Quantar::HDLC_Rx(Decode_HDLC($Serial_Data)); # Process a full data stream.
-					#print "Serial Str Data Rx len() = " . length($Serial_Buffer) . "\n";
-#if (length$Serial_Buffer >10) {
-#	print "Serial Str Data Rx len() = " . length($Serial_Buffer) . "\n";
-#	P25Link::Bytes_2_HexString(substr($Serial_Buffer, 0, length($SerialBuffer)));
-#}
-#					$Serial_Data = ""; # Clear Rx buffer.
-					#$Buffer = substr($Buffer, $x, length($Buffer) - $x);
-					#$x = 0;
-#				}
-#				$Serial_Data = ""; # Clear Rx buffer.
-#			} else {
-				# Add Bytes until the end of data stream (0x7E):
-#				$Serial_Data .= substr($Buffer, $x, 1);
-#			}
-#		}
-	}
-	return "";
+sub Read {
+    my ($count, $bytes) = $SerialPort->read(255);
+    if (!defined $count) {
+        Diagnostics::count('read_error');
+        $bytes = '';
+    }
+    my @startup = splice @pending_startup;
+    for my $frame (@startup, $parser->feed($bytes // '', P25Link::GetTickCount())) {
+        my $cmd = ord substr($frame,2,1);
+        if ($cmd == 0x31) {
+            local $Diagnostics::in_voice = Diagnostics::rf_frame($frame, P25Link::GetTickCount());
+            Quantar::HDLC_Rx("\xfd\x03" . substr($frame,4));
+        } else {
+            Diagnostics::count(sprintf('response_%02x', $cmd));
+            Diagnostics::dvm_debug($frame) if $cmd >= 0xf1 && $cmd <= 0xf5;
+            if ($cmd == 0x01) {
+                Diagnostics::level('vcp_free_units', ord substr($frame,10,1));
+                Diagnostics::level('vcp_flags', ord substr($frame,3,1));
+            } elsif ($cmd == 0x70) {
+                Diagnostics::level('ack_command', ord substr($frame,3,1));
+            } elsif ($cmd == 0x7f) {
+                Diagnostics::level('nak_command', ord substr($frame,3,1));
+                Diagnostics::level('nak_reason', ord substr($frame,4,1));
+            }
+        }
+    }
 }
 
 sub Printer {
@@ -151,24 +133,43 @@ sub Printer {
 
 
 sub Tx {
-	my ($Data) = @_;
-	#$Data = Encode_HDLC($Data);
-	#$SerialPort->write($Data . chr(0x7E));
-	#P25Link::Bytes_2_HexString($Data);
-	#print color('blue'),"Serial Tx len() = " . length($Data) . "\n";
-	$Data = substr($Data, 2, length($Data) - 2); # Remove first 2 Bytes for DVM.
-	$Data = chr(0xFE) . chr(length($Data) + 4) . chr(0x31) . chr(0x00) . $Data; # Add DVM Header.
-	#print color('blue'),"Serial Tx len(+2) = " . length($Data) . "\n";
-	#P25Link::Bytes_2_HexString($Data);
-
-	$SerialPort->write($Data);
-
-	my $SerialWait = (8.0 / 9600.0) * (length($Data) + 2); # Frame length delay.
-	nanosleep($SerialWait * 1000000000.0);
-	#if ($Verbose = 2) { print "  nanosleep = $SerialWait\n"; }
+    if ($owner && ($_[2] // '') ne $owner) {
+        Diagnostics::count('tx_conflict');
+        return;
+    }
+    return $scheduler->enqueue(@_);
 }
-
-
+sub Owner { $owner }
+sub Claim { $owner = $_[0] }
+sub Play {
+    my ($frames) = @_;
+    return unless @$frames;
+    $speech = $frames;
+    Claim('local');
+}
+sub Service {
+    my $now = P25Link::GetTickCount();
+    if ($speech) {
+        if (Failed() || !Quantar::GetHDLC_Handshake() || Quantar::GetLocalRx()) {
+            Cancel('local');
+            @$speech = ();
+        }
+        if (!@$speech && Empty()) {
+            $speech = undef;
+            Claim('');
+            Quantar::SetHDLC_TxTraffic(0);
+        } elsif (@$speech && Ready($now)) {
+            my $data = P25Link::HexString_2_Bytes(shift @$speech);
+            Quantar::HDLC_Tx($data, 1, 'local');
+        }
+    }
+    return $scheduler->service($now);
+}
+sub Ready { $scheduler->ready($_[0]) }
+sub Failed { $scheduler->failed }
+sub Cancel { $scheduler->cancel($_[0]) }
+sub Deadline { $scheduler->deadline }
+sub Empty { $scheduler->empty }
 
 sub Encode_HDLC {
 	my ($Data) = @_;

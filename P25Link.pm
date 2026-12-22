@@ -2,6 +2,7 @@ package P25Link;
 # P25Link.pm
 
 use strict;
+use Time::HiRes qw(clock_gettime CLOCK_MONOTONIC);
 use warnings;
 use Switch;
 use Config::IniFiles;
@@ -215,7 +216,7 @@ sub Events {
 		if ($P25Link{$key}{'Connected'}) {
 			my $TalkGroup;
 			my $OutBuffer;
-			for my $fh ($P25Link{$key}{'Sel'}->can_read(Read_Timeout)) {
+			for my $fh ($P25Link{$key}{'Sel'}->can_read($Packets::Mode == 0 ? 0 : Read_Timeout)) {
 				my $RemoteHost = $fh->recv(my $Buffer, MaxLen);
 				$RemoteHost = $fh->peerhost;
 				$P25Link{$key}{'RemoteHost'} = $RemoteHost;
@@ -260,10 +261,7 @@ sub Verbose {
 # Misc ##########################################################################
 #################################################################################
 sub GetTickCount {
-	my ($epochSecs, $epochUSecs) = Time::HiRes::gettimeofday();
-	my $num = $epochSecs . '.' . $epochUSecs;
-	#print "Hello " . "$epochSecs $epochUSecs $Time::HiRes::VERSION \n";
-	#print "Hello $num\n";
+    return clock_gettime(CLOCK_MONOTONIC);
 }
 
 sub Bytes_2_HexString {

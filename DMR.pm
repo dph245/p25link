@@ -19,8 +19,6 @@ use constant PackageID => "MMDVM_Unknown";
 #use constant PackageID => "MMDVM Motorola Quantar";
 #use constant PackageID => "MMDVM Motorola DIU 3000";
 
-use constant BMPasword => "passw0rd";
-use constant DMRPlusPasword => "PASSWORD";
 
 use constant Waiting_Connect => 0x00;
 use constant Waiting_Login => 0x01;
@@ -64,8 +62,8 @@ sub Init {
 	$DMR{'ServerPort'} = $cfg->val('DMR', 'ServerPort');
 	#$DMR{'Jitter'} = $cfg->val('DMR', 'Jitter');
 	$DMR{'LocalPort'} = $cfg->val('DMR', 'LocalPort');
-	$DMR{'Password'} = $cfg->val('DMR', 'Password');
-	$DMR{'Options'} = "" . $cfg->val('DMR', 'Options');
+	$DMR{'Password'} = $cfg->val('DMR', 'Password') // '';
+	$DMR{'Options'} = $cfg->val('DMR', 'Options') // '';
 	if (length($DMR{'Options'}) <= 0) {$DMR{'Options'} = ""}
 	$My_RxFreq = $cfg->val('DMR', 'RxFrequency');
 	$My_ColorCode = $cfg->val('DMR', 'ColorCode');
@@ -83,8 +81,6 @@ sub Init {
 	print "  ServerPort = $DMR{'ServerPort'}\n";
 	#print "  Jitter = $DMR{'Jitter'}\n";
 	print "  LocalPort = $DMR{'LocalPort'}\n";
-	print "  Password = $DMR{'Password'}\n";
-	print "  Options = $DMR{'Options'}\n";
 	print "  My_RxFreq = $My_RxFreq\n";
 	print "  My_ColorCode = $My_ColorCode\n";
 	print "  My_HeightAGL = $My_HeightAGL\n";
@@ -236,7 +232,6 @@ sub Rx {
 				if ($Verbose) {print "  Salt = $DMR{'Salt'}\n"; }
 				$DMR{'Salt4'} = substr($Buffer, 6, 4);
 				#$DMR{'Salt'} = "0A7ED498";
-				#$DMR{'Password'} = "DL5DI";
 				RPTK_Tx();
 				$DMR{'State'} = Waiting_Authorization;
 				StartTimeoutTimer();
@@ -381,28 +376,8 @@ sub RPTK_Tx {
 	} else {
 		$Data .= $DMR{'RepeaterID8'};
 	}
-	# Salt stuff
-	# DMR{$'Salt'} = "0A7ED498";
-	# $DMR{'Password'} = "DL5DI";
-	if ($Verbose > 1) {
-		print "  Salt = $DMR{'Salt'} Len(Salt) = " . length($DMR{'Salt'}) . "\n";
-		print "  A = " . substr($DMR{'Salt'}, 0, 2) . "\n";
-		print "  B = " . substr($DMR{'Salt'}, 2, 2) . "\n";
-		print "  C = " . substr($DMR{'Salt'}, 4, 2) . "\n";
-		print "  D = " . substr($DMR{'Salt'}, 6, 2) . "\n";
-		print "  Salt + Password = " . $DMR{'Salt'} . $DMR{'Password'} . "\n";
-	}
 	my $HexKey = sha256_hex($DMR{'Salt'} . $DMR{'Password'});
 	my $Key4 = sha256($DMR{'Salt4'} . $DMR{'Password'});
-	if ($Verbose > 1) { print "  HexKey = $HexKey\n"; }
-	# if ($Verbose) { print "  len(Key) = " . length($Key) . "\n"; }
-
-	#my $Key2;
-	#for (my $x = 0; $x < length($HexKey); $x = $x + 2) {
-	#	$Key2 .= chr(hex(substr($HexKey, $x, 2)));
-	#}
-	#if ($Key eq $Key2) { print "  Equal keys: $HexKey\n"; }
-
 	if ($DMR{'MMDVM_Host_Mode'}) {
 		$Data .= $Key4;
 	} else {
@@ -710,7 +685,7 @@ sub Events {
 	if ($DMR{'Enabled'}) {
 		if ($DMR{'Linked'}) {
 			# DMR UDP Receiver
-			for my $DMR_fh ($DMR{'Sel'}->can_read($Read_Timeout)) {
+			for my $DMR_fh ($DMR{'Sel'}->can_read($Packets::Mode == 0 ? 0 : $Read_Timeout)) {
 				$DMR{'RemoteHost'} = $DMR_fh->recv(my $Buffer, $MaxLen);
 				$DMR{'RemoteHost'} = $DMR_fh->peerhost;
 				if ($Verbose > 1) { print "  DMR Remote Host = " . $DMR{'RemoteHost'} . "\n"; }

@@ -33,3 +33,20 @@ inc/
 /MANIFEST.bak
 /pm_to_blib
 /*.zip
+
+/.baseline/
+
+# Station files and local recovery artifacts
+[Hh][Oo][Ss][Tt][Ss].[Ll][Oo][Cc][Aa][Ll]*
+hosts.blacklist*
+hosts.txt.previous
+config.local*
+config.ini.*
+.env
+*.log
+*.bundle
+*.tar.gz
+*.zip
+*.pem
+*.key
+__pycache__/

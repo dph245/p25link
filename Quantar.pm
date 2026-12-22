@@ -2,6 +2,7 @@ package Quantar;
 # Quantar.pm
 
 use strict;
+use Diagnostics;
 use warnings;
 use Switch;
 use Config::IniFiles;
@@ -171,7 +172,7 @@ sub Init {
 	$HDLC{'RR_Timer'}{'NextTime'} = 0;
 	$HDLC{'Connection_WD_Timer'}{'Enabled'} = 1;
 	$HDLC{'Connection_WD_Timer'}{'Interval'} = 10; # Seconds.
-	$HDLC{'Connection_WD_Timer'}{'NextTime'} = P25Link::GetTickCount();
+	Start_Connection_WD_Timer();
 	$HDLC{'SABM_Timer'}{'Enabled'} = 1;
 	$HDLC{'SABM_Timer'}{'Interval'} = 0.5; # Seconds.
 	$HDLC{'SABM_Timer'}{'NextTime'} = 0;
@@ -558,6 +559,7 @@ sub HDLC_Rx {
 							if ($Verbose) {
 								print "AstroTalkGroup = $Quant{'AstroTalkGroup'}\n";
 							}
+							Diagnostics::uplink("tg_decoded");
 							Packets::AddLinkTG($Quant{'AstroTalkGroup'}, 1);
 						}
 					}
@@ -921,6 +923,7 @@ sub HDLC_Rx {
 			if ($Verbose) { print color('yellow'), "  0x0B calling HDLC_Tx_XID\n", color('reset'); }
 			HDLC_Tx_XID(0x0B);
 			$HDLC_Handshake = 1;
+            Start_Connection_WD_Timer();
 			$HDLC{'RR_Timer'}{'Enabled'} = 1;
 			
 			#if ($Verbose) { print color('yellow'), "  0x0B calling HDLC_Tx_RR\n", color('reset'); }
@@ -971,6 +974,7 @@ sub Start_RR_Timer {
 }
 
 sub HDLC_Connection_WD_Timer { # HDLC connection watchdog.
+    return if $Packets::Mode == 0; # DVM firmware handles RR internally.
 	if ($HDLC{'Connection_WD_Timer'}{'Enabled'}) {
 		if (P25Link::GetTickCount() >= $HDLC{'Connection_WD_Timer'}{'NextTime'}) {
 			if ($Verbose) { print color('Yellow'), "HDLC_Connection_WD_Timer event\n", color('reset'); }
@@ -979,8 +983,8 @@ sub HDLC_Connection_WD_Timer { # HDLC connection watchdog.
 				if ($Verbose) {
 					print "----------------------------------------------------------------------\n";
 				}
-		}
-		$HDLC{'Connection_WD_Timer'}{'NextTime'} = P25Link::GetTickCount() + $HDLC{'Connection_WD_Timer'}{'Interval'};
+            Start_Connection_WD_Timer();
+        }
 	}
 }
 
@@ -1011,15 +1015,15 @@ sub HDLC_SABM_Timer { # HDLC SABM Tx to init connection.
 }
 
 sub HDLC_Tx {
-	my ($Data, $Restart_RR_Timer) = @_;
+	my ($Data, $Restart_RR_Timer, $owner) = @_;
 	my $CRC;
 	my $MSB;
 	my $LSB;
-	if ($Restart_RR_Timer) { Start_RR_Timer(); }
+	if ($Restart_RR_Timer && $Packets::Mode != 0) { Start_RR_Timer(); }
 	#$Data = chr(0xFD) . chr(0x3F);
 	if ($Verbose) { print color('green'), "HDLC_Tx\n"; }
 	if ($Packets::Mode == 0) { # Mode = 0 Serial
-		Serial::Tx($Data);
+		return Serial::Tx($Data, $Restart_RR_Timer, $owner);
 	} elsif ($Packets::Mode == 1) { # Mode = 1 STUN
 		CiscoSTUN::Tx($Data);
 	} elsif ($Packets::Mode == 2) { # Mode = 2 Quantar Bridge

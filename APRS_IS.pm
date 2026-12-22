@@ -66,7 +66,6 @@ sub Init {
 	$My_Comment = $cfg->val('APRS', 'APRSComment');
 	$Verbose = $cfg->val('APRS', 'Verbose');
 	print "  Enabled = $APRS{'Enabled'}\n";
-	print "  Passcode = $APRS{'Passcode'}\n";
 	print "  Suffix = $APRS{'Suffix'}\n";
 	print "  Server = $APRS{'Server'}\n";
 	print "  APRS File $APRS{'File'}\n";
@@ -84,7 +83,7 @@ sub Init {
 
 	$Callsign = $cfg->val('MMDVM', 'Callsign');
 
-	if ($APRS{'Passcode'} ne Ham::APRS::IS::aprspass($Callsign)) {
+	if ($APRS{'Enabled'} && ($APRS{'Passcode'} // '') ne Ham::APRS::IS::aprspass($Callsign)) {
 		$APRS{'Server'} = undef;
 		$APRS{'Enabled'} = 0;
 		warn color('red'), "APRS invalid pasword.\n", color('reset');

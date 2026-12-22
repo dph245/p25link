@@ -173,7 +173,7 @@ sub Events {
 		if ($P25NX{$key}{'Connected'}) {
 			my $TalkGroup;
 			my $OutBuffer;
-			for my $fh ($P25NX{$key}{'Sel'}->can_read(Read_Timeout)) {
+			for my $fh ($P25NX{$key}{'Sel'}->can_read($Packets::Mode == 0 ? 0 : Read_Timeout)) {
 				my $RemoteHost = $fh->recv(my $Buffer, MaxLen);
 				$RemoteHost = $fh->peerhost;
 				$P25NX{$key}{'RemoteHost'} = $RemoteHost;

@@ -24,7 +24,7 @@ use warnings;
 use diagnostics;
 use Switch;
 use Config::IniFiles;
-use Time::HiRes qw(nanosleep);
+
 #use Data::Dumper qw(Dumper);
 
 #use RPi::Pin;
@@ -64,6 +64,8 @@ use P25NX;
 use RDAC;
 use DMR;
 use Packets;
+use Diagnostics;
+use TalkgroupSpeech;
 #use RS;
 #use Golay2087;
 #use Golay24128;
@@ -117,15 +119,8 @@ my $OS = $^O;
 print "  Current OS: $OS\n";
 print "  Perl version: $]\n";
 print "  AppName: $0\n\n";
-my $ConfigFile;
-my $UserNum = 0;
-($ConfigFile = "/opt/p25link/config.ini", $UserNum = 0) = @ARGV;
-if ($ConfigFile eq "" or $ConfigFile eq undef) {
-	$ConfigFile = "/opt/p25link/config.ini";
-	print "Config File = $ConfigFile\n";
-} else {
-	print "  Arguments: $ConfigFile\n";
-}
+my $ConfigFile = length($ARGV[0] // '') ? $ARGV[0] : "$RealBin/config.ini";
+print "  Config File = $ConfigFile\n";
 #print "ARGV @ARGV\n";
 print "----------------------------------------------------------------------\n";
 
@@ -143,6 +138,7 @@ print "----------------------------------------------------------------------\n"
 # Voice Announce.
 my $SpeechFile;
 my $SpeechIni;
+my $digitSpeech;
 my @Speech_Zero;
 my @Speech_One;
 my @Speech_Two;
@@ -363,7 +359,7 @@ if ($Packets::Mode == 0) { # If Serial (Mode 0) is selected:
 }
 # Program exit:
 print "----------------------------------------------------------------------\n";
-ReadMode 0; # Set keys back to normal State.
+ReadMode 0 if $Packets::HotKeys; # Restore only when using a terminal.
 if ($Packets::Mode == 0) { # Close Serial Port:
 	Serial::Close();
 } elsif ($Packets::Mode == 1) {
@@ -423,6 +419,9 @@ sub Load_VoiceAnnounce {
 	$SpeechFile = $cfg->val('Settings', 'SpeechFile');
 	print "  File = $SpeechFile\n";
 	$SpeechIni = Config::IniFiles->new( -file => $SpeechFile);
+    my $short = $cfg->val('Settings', 'ShortVoicePrompts', 0) eq '1';
+    $digitSpeech = eval { TalkgroupSpeech->new($SpeechIni, $short) };
+    warn "Digit announcements disabled: $@" if $@;
 	@Speech_Zero = $SpeechIni->val('Zero', 'byte');
 	@Speech_One = $SpeechIni->val('One', 'byte');
 	@Speech_Two = $SpeechIni->val('Two', 'byte');
@@ -737,12 +736,20 @@ sub SaySomething {
 			@Speech = @Speech_Nine;
 		}
 		else {
-			print "Unknown Speech_Zero";
-			@Speech = @Speech_Zero;
+            @Speech = $digitSpeech->announce($ThingToSay) if $digitSpeech;
+            if (@Speech) {
+                print "Talkgroup $ThingToSay" if $Verbose;
+            } else {
+                @Speech = @Speech_Zero;
+            }
 		}
 	}
 	print "\n";
-	for (my $x = 0; $x < scalar(@Speech); $x++) {
+    if ($Packets::Mode == 0 && @Speech) {
+        Serial::Play(\@Speech);
+        return;
+    }
+    for (my $x = 0; $x < scalar(@Speech); $x++) {
 		my $Message = P25Link::HexString_2_Bytes($Speech[$x]);
 		Quantar::HDLC_Tx($Message, 1);
 	}
@@ -908,6 +915,8 @@ sub HotKeys {
 }
 
 sub Announcements_Player {
+    return if $Packets::Mode == 0 && (MMDVM::Busy() || Serial::Owner()
+        || !Serial::Empty() || Serial::Failed());
 	# Voice announce.
 	if (Quantar::GetHDLC_Handshake() and (Quantar::GetLocalRx() == 0) and $Packets::Pending_VA) {
 		if ($Packets::VA_Message <= 0xFFFF) { APRS_IS::Update_TG($Packets::VA_Message); }
@@ -918,8 +927,9 @@ sub Announcements_Player {
 		$Packets::Pending_VA = 0;
 	}
 
-	# Courtesy tone.
-	if (Quantar::GetHDLC_Handshake() and (Quantar::GetLocalRx() == 0) and ($Packets::Pending_CourtesyTone > 0)) {
+    return if $Packets::Mode == 0 && Serial::Owner();
+    # Courtesy tone.
+    if (Quantar::GetHDLC_Handshake() and (Quantar::GetLocalRx() == 0) and ($Packets::Pending_CourtesyTone > 0)) {
 		if ($Packets::UseLocalCourtesyTone > 0 and $Packets::Pending_CourtesyTone >= 1) {
 			#if ($Verbose) {print "Courtesy tone expected $Pending_CourtesyTone\n";}
 			if ($Packets::Pending_CourtesyTone == 1){
@@ -939,6 +949,8 @@ sub Announcements_Player {
 # Main Loop #####################################################################
 #################################################################################
 sub MainLoop {
+    $LoopOldTime = P25Link::GetTickCount();
+    my $nextMaintenance = $LoopOldTime;
 	while ($Run) {
 		$Packets::Scan = 0;
 
@@ -953,12 +965,17 @@ sub MainLoop {
 			CiscoSTUN::Events();
 		}
 
-		DMR::Events();
+        # Drain due UDP before deciding whether the next voice slot is empty.
+        DMR::Events();
 
 		# MMDVM WritePoll beacon.
 		MMDVM::TimeoutTimer();
 		# MMDVM Receiver.
-		MMDVM::Events();
+        MMDVM::Events();
+        if ($Packets::Mode == 0) {
+            MMDVM::Service();
+            Serial::Service();
+        }
 
 		# P25Link Receiver
 		P25Link::Events();
@@ -970,23 +987,27 @@ sub MainLoop {
 		Packets::PauseTGScan_Timer();
 		Packets::TxLossTimeout_Timer(); # End of Tx timmer (1 sec).
 		Announcements_Player();
-		Packets::RemoveDynamicTGLink(); # Remove Dynamic Talk Group Link.
-		RDAC::Timer();
-		APRS_IS::Refresh_Timer(); # APRS-IS Timer to send position/objects to APRS-IS.
+        # Scanning the complete hosts list is not a per-frame task.
+        if (P25Link::GetTickCount() >= $nextMaintenance) {
+            $nextMaintenance = P25Link::GetTickCount() + 0.1;
+            Packets::RefreshHosts(P25Link::GetTickCount());
+            Packets::RemoveDynamicTGLink();
+            RDAC::Timer();
+            # APRS may reconnect synchronously. Defer that work during playout.
+            APRS_IS::Refresh_Timer() unless $Packets::Mode == 0 && (MMDVM::Busy() || Serial::Owner());
+        }
 		HotKeys(); # Keystrokes events.
-		if ($Packets::Trigger) {
-			my $Now = P25Link::GetTickCount;
-			my $CycTime = $Now - $LoopOldTime;
-			if ($CycTime >= .03) {
-				print color('yellow'), "Looping, cycle = $CycTime\n", color('reset');
-			} elsif ($CycTime >= .05) {
-				print color('bright_yellow'), "Looping, cycle = $CycTime\n", color('reset');
-			} elsif ($CycTime >= .07) {
-				print color('on_yellow'), "Looping, cycle = $CycTime\n", color('reset');
-			}
-			$LoopOldTime = $Now;
-			$Packets::Trigger = 0;
-		}
+        my $now = P25Link::GetTickCount();
+        Diagnostics::interval('loop', $now - $LoopOldTime);
+        $LoopOldTime = $now;
+        Serial::Service() if $Packets::Mode == 0 && !Serial::Empty();
+        $Packets::Trigger = 0;
+        Diagnostics::report($now) unless $Packets::Mode == 0 && (Serial::Owner() || !Serial::Empty());
+        if ($Packets::Mode == 0) {
+            my $wait = Serial::Deadline() - P25Link::GetTickCount();
+            $wait = 0.001 if $wait <= 0 || $wait > 0.001;
+            select(undef, undef, undef, $wait);
+        }
 		#my $NumberOfTalkGroups = scalar keys %TG;
 		#print "Total number of links is: $NumberOfTalkGroups\n\n";
 	}
